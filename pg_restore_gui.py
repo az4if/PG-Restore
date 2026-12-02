@@ -198,6 +198,39 @@ def apply_icons(win, ui_dark: bool):
         pass
 
 
+def _colorref(hexstr: str) -> int:
+    """'#rrggbb' -> Windows COLORREF (0x00BBGGRR)."""
+    h = hexstr.lstrip("#")
+    return int(h[0:2], 16) | (int(h[2:4], 16) << 8) | (int(h[4:6], 16) << 16)
+
+
+def style_titlebar(win, dark: bool):
+    """Make the Windows title bar (and its minimise / maximise / close buttons) follow the theme.
+
+    Windows 11 lets us set the exact caption, text and border colours, so the bar blends into the window.
+    Windows 10 only supports its built-in dark or light bar, and ignores the colour calls."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        dwm = ctypes.windll.dwmapi
+
+        def put(attr, value):
+            v = ctypes.c_int(value)
+            return dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+
+        i = 1 if dark else 0
+        if put(20, i) != 0:  # DWMWA_USE_IMMERSIVE_DARK_MODE (dark / light buttons)
+            put(19, i)
+        put(35, _colorref(BG[i]))  # DWMWA_CAPTION_COLOR  (Windows 11)
+        put(36, _colorref(TEXT[i]))  # DWMWA_TEXT_COLOR
+        put(34, _colorref(CARD_BORDER[i]))  # DWMWA_BORDER_COLOR
+    except Exception:  # noqa: BLE001  - purely cosmetic
+        pass
+
+
 KIND_STYLE = {  # glyph, colour, soft background
     "success": ("✓", OK, ("#dcfce7", "#12301f")),
     "error": ("✕", ERR, ("#fee2e2", "#3a1618")),
@@ -262,6 +295,7 @@ class Dialog(ctk.CTkToplevel):
         self.transient(parent)
         self.after(60, self._take_focus)
         self.after(250, lambda: apply_icons(self, ctk.get_appearance_mode() == "Dark"))
+        self.after(120, lambda: style_titlebar(self, ctk.get_appearance_mode() == "Dark"))
 
     def _take_focus(self):
         try:
@@ -326,6 +360,7 @@ class App(ctk.CTk):
         self._on_mode(s.get("mode", "Restore") if s.get("mode") in ("Restore", "Backup") else "Restore")
         self._on_appearance()
         self.after(300, lambda: apply_icons(self, ctk.get_appearance_mode() == "Dark"))
+        self.after(350, lambda: style_titlebar(self, ctk.get_appearance_mode() == "Dark"))
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(60, self._poll)
         threading.Thread(target=lambda: self.q.put(("tools",) + tools_summary()), daemon=True).start()
@@ -480,7 +515,7 @@ class App(ctk.CTk):
         self.progress = ctk.CTkProgressBar(right, height=6, mode="determinate")
         self.progress.set(0)
         self.progress.grid(row=2, column=0, sticky="ew", padx=18, pady=(8, 10))
-        self.log = ctk.CTkTextbox(right, wrap="word", font=F(12, mono=True), activate_scrollbars=True)
+        self.log = ctk.CTkTextbox(right, wrap="none", font=F(12, mono=True), activate_scrollbars=True)
         self.log.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.log.configure(state="disabled")
 
@@ -593,6 +628,8 @@ class App(ctk.CTk):
         for tag, col in TAG_COLORS[mode].items():
             self.log.tag_config(tag, foreground=col)
         apply_icons(self, mode == "Dark")
+        style_titlebar(self, mode == "Dark")
+        self.after(150, lambda: style_titlebar(self, ctk.get_appearance_mode() == "Dark"))
 
     # ------------------------------------------------------------ UI utils
     def _on_mode(self, value):
@@ -725,6 +762,10 @@ class App(ctk.CTk):
 
     def _append_log(self, items):
         """items: list of (text, tag). One state toggle for the whole batch."""
+        try:
+            follow = self.log.yview()[1] >= 0.99  # only follow new output if the user hasn't scrolled up
+        except (tk.TclError, IndexError):
+            follow = True
         self.log.configure(state="normal")
         for text, tag in items:
             self.log.insert("end", text.rstrip("\n") + "\n", tag or ())
@@ -733,7 +774,8 @@ class App(ctk.CTk):
                 self.log.delete("1.0", "1500.0")
         except (tk.TclError, ValueError):
             pass
-        self.log.see("end")
+        if follow:
+            self.log.yview_moveto(1.0)  # scroll down only; keeps any sideways scroll position
         self.log.configure(state="disabled")
 
     def _set_busy(self, busy: bool, status: str = None):

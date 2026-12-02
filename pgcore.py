@@ -17,7 +17,7 @@ import time
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 APP_NAME = "PG Restore"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_AUTHOR = "AziF"
 
 IS_WIN = os.name == "nt"

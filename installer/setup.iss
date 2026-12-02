@@ -2,7 +2,7 @@
 ; Build with build_setup.bat (it passes /DMyAppVersion=...), or open this file in Inno Setup.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.0.0"
+  #define MyAppVersion "2.0.1"
 #endif
 #define MyAppName "PG Restore"
 #define MyAppExe "PG Restore.exe"

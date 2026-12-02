@@ -62,7 +62,7 @@ echo Using: %ISCC%
 REM ---- 6. Setup.exe ----------------------------------------------------------------
 echo.
 echo [4/4] Building Setup.exe...
-set "APPVER=2.0.0"
+set "APPVER=2.0.1"
 for /f "delims=" %%v in ('%PY% -c "import pgcore; print(pgcore.APP_VERSION)"') do set "APPVER=%%v"
 "%ISCC%" /Qp "/DMyAppVersion=%APPVER%" "installer\setup.iss"
 if errorlevel 1 goto :fail
