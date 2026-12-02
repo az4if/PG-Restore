@@ -2,6 +2,7 @@ Copy these into this folder (pgsql\bin):
 
   psql.exe
   pg_restore.exe
+  pg_dump.exe      (needed for the Backup feature)
   ALL the .dll files from the same PostgreSQL "bin" folder
 
 Where to get them:

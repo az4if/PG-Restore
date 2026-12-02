@@ -1,536 +1,626 @@
 #!/usr/bin/env python3
 """
-PG Restore - a small desktop app to restore a PostgreSQL database
-from a .sql / .sql.gz / .dump (custom, tar or directory) backup.
+PG Restore - restore and back up PostgreSQL databases (local or cloud).
 
-Standalone: the PostgreSQL client tools (psql, pg_restore + DLLs) are expected in
-a 'pgsql/bin' folder next to this script / the built exe. Falls back to PATH.
+Restore from .sql / .sql.gz / .dump (custom, tar or directory); back up to .dump,
+.sql, .sql.gz or a parallel folder dump. Light, dark and system themes.
+
+Standalone: the PostgreSQL client tools (psql, pg_restore, pg_dump + DLLs) are expected in
+a 'pgsql/bin' folder next to this script / the installed exe. Falls back to PATH.
+
+The code is split in three files:
+    pg_restore_gui.py   this file: the window
+    engine.py           connection test, restore and backup workers
+    pgcore.py           URL handling, hints, backup formats, tool lookup, settings
 """
 
-import gzip
-import ipaddress
 import os
 import queue
-import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
-from urllib.parse import unquote, urlsplit, urlunsplit
+from tkinter import filedialog
+from tkinter import font as tkfont
+from urllib.parse import urlsplit
 
-IS_WIN = os.name == "nt"
-NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
+import customtkinter as ctk
+from PIL import Image, ImageTk
 
-ACCENT = "#2563eb"
-ACCENT_HOVER = "#1d4ed8"
-BG = "#f5f6f8"
-URL_PLACEHOLDER = "postgresql://user:password@host:5432/dbname"
-
-# ----------------------------------------------------------------- helpers
-
-
-def mask(text: str) -> str:
-    """Hide passwords inside postgres:// URLs."""
-    return re.sub(r"(://[^:/@\s]+:)[^@\s]+@", r"\1****@", text)
-
-
-def app_dir() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
-
-
-ERR_RE = re.compile(r"\b(ERROR|FATAL):|pg_restore: error")
-
-
-def hint_for(err: str) -> str:
-    """Plain-language explanation for the most common restore errors."""
-    low = err.lower()
-    if "already exists" in low:
-        return (
-            "The target database already contains some of these objects. Restore into an empty "
-            "database, or tick 'Ignore errors and continue'. For .dump files you can also tick "
-            "'Drop existing objects'."
-        )
-    if "transaction_timeout" in low or "unrecognized configuration parameter" in low:
-        return (
-            "The backup uses a setting this server doesn't recognise (usually because the backup "
-            "was made by a newer PostgreSQL than the target server). This is normally harmless: "
-            "tick 'Ignore errors and continue'."
-        )
-    if "role" in low and "does not exist" in low:
-        return (
-            "The backup refers to a database user (role) that doesn't exist on the target. Tick "
-            "'Ignore errors and continue' to skip the owner/permission statements, or create the role first."
-        )
-    if "extension" in low and ("not available" in low or "permission denied" in low):
-        return "The backup needs an extension that the target server doesn't provide or that you aren't allowed to create."
-    if "permission denied" in low:
-        return "The database user in the URL doesn't have enough rights for this restore."
-    if "syntax error" in low:
-        return (
-            "A statement in the file couldn't be parsed. Check that it is a complete plain SQL "
-            "backup (not cut off, not another format)."
-        )
-    if "invalid command" in low:
-        return "The file contains a psql command that this psql version doesn't understand."
-    return ""
-
-
-# ------------------------------------------------- remote / cloud database support
-
-
-def is_remote(host: str) -> bool:
-    """True for public hosts; False for localhost, LAN addresses and docker service names."""
-    h = (host or "").strip().lower()
-    if not h or ("." not in h and ":" not in h):
-        return False
-    try:
-        ip = ipaddress.ip_address(h)
-        return not (ip.is_private or ip.is_loopback or ip.is_link_local)
-    except ValueError:
-        return not h.endswith((".local", ".internal", ".lan", ".localdomain"))
-
-
-def prepare_url(url: str):
-    """Return (url_for_the_tools, extra_env, notes).
-
-    - the password is moved into PGPASSWORD, so it isn't visible in the process list
-      (this also copes with an unencoded '@' in the password)
-    - sslmode=require is added for remote hosts when the URL doesn't set an SSL mode
-    """
-    notes = []
-    try:
-        p = urlsplit(url)
-        host = p.hostname or ""
-        port = p.port
-    except ValueError:
-        return url, {}, notes  # unusual URL: leave it to libpq
-    if "," in p.netloc.rpartition("@")[2]:
-        return url, {}, notes  # multi-host URL: leave it alone
-    env = {}
-    if p.password is not None:
-        env["PGPASSWORD"] = unquote(p.password)
-    hostpart = f"[{host}]" if ":" in host else host
-    if port:
-        hostpart += f":{port}"
-    netloc = (p.username + "@" if p.username else "") + hostpart
-    query = p.query
-    keys = {kv.split("=", 1)[0].lower() for kv in query.split("&") if kv}
-    if is_remote(host) and "sslmode" not in keys:
-        query += ("&" if query else "") + "sslmode=require"
-        notes.append("Remote host detected: SSL is required (sslmode=require added).")
-    return urlunsplit((p.scheme, netloc, p.path, query, p.fragment)), env, notes
-
-
-def provider_info(url: str):
-    """Recognise popular hosted PostgreSQL providers. Returns (name or None, [warnings])."""
-    try:
-        p = urlsplit(url)
-        host = (p.hostname or "").lower()
-        port = p.port
-    except ValueError:
-        return None, []
-    name, notes = None, []
-    if host.endswith("neon.tech"):
-        name = "Neon"
-        if "-pooler" in host:
-            notes.append(
-                "This is Neon's pooled connection. For restores use the direct connection "
-                "(the same host without '-pooler')."
-            )
-    elif "supabase" in host:
-        name = "Supabase"
-        if port == 6543:
-            notes.append(
-                "Port 6543 is Supabase's transaction pooler, which is unreliable for restores. "
-                "Use the Session pooler (port 5432) or the direct connection."
-            )
-        if host.startswith("db.") and host.endswith(".supabase.co"):
-            notes.append(
-                "Supabase's direct host is IPv6-only unless you have the IPv4 add-on. If it won't "
-                "connect, use the Session pooler connection string instead."
-            )
-    elif host.endswith("aivencloud.com"):
-        name = "Aiven"
-    elif host.endswith("prisma.io") or "prisma-data.net" in host:
-        name = "Prisma Postgres"
-    elif host.endswith("render.com"):
-        name = "Render"
-    elif host.endswith(("rlwy.net", "railway.app")):
-        name = "Railway"
-    elif host.endswith("rds.amazonaws.com"):
-        name = "AWS RDS"
-    elif host.endswith("postgres.database.azure.com"):
-        name = "Azure Database for PostgreSQL"
-    elif host.endswith("ondigitalocean.com"):
-        name = "DigitalOcean"
-    return name, notes
-
-
-def connection_hint(err: str) -> str:
-    low = err.lower()
-    if "password authentication failed" in low or "authentication failed" in low:
-        return (
-            "Wrong user name or password. Copy the connection string again from your provider's "
-            "dashboard (some providers show the password only once)."
-        )
-    if "could not translate host name" in low or "name or service not known" in low or "no such host" in low:
-        return (
-            "The host name couldn't be found. Check the URL. Supabase's direct host "
-            "(db.<project>.supabase.co) is IPv6-only: on an IPv4 network use the Session pooler string."
-        )
-    if "no pg_hba.conf entry" in low:
-        return "The server refused this connection (SSL setting or IP allow-list). Check the provider's network settings."
-    if "timeout expired" in low or "timed out" in low or "connection refused" in low:
-        return "Couldn't reach the server. Check host and port, your internet/VPN/firewall, and the provider's IP allow-list."
-    if "database" in low and "does not exist" in low:
-        return "That database name doesn't exist on the server. Check the last part of the URL."
-    if "ssl" in low and ("not support" in low or "required" in low or "certificate" in low):
-        return (
-            "SSL problem. For a server that has no SSL add ?sslmode=disable to the URL; "
-            "for certificate errors try sslmode=require."
-        )
-    return ""
-
-
-LIST_SKIP_RE = re.compile(r"^\d+;\s+\d+\s+\d+\s+(COMMENT - EXTENSION |COMMENT - SCHEMA public |SCHEMA - public )")
-
-
-def make_restore_list(pg_restore: str, path: str, env: dict):
-    """Cloud-friendly mode for dump files: write a restore list that leaves out the items
-    managed databases don't let you touch (extension comments, the built-in public schema).
-    Returns (list_file_path or None, number_of_items_skipped)."""
-    res = subprocess.run([pg_restore, "-l", path], capture_output=True, creationflags=NO_WINDOW, env=env)
-    if res.returncode != 0:
-        return None, 0
-    lines, skipped = [], 0
-    for line in res.stdout.decode("utf-8", errors="replace").splitlines():
-        if LIST_SKIP_RE.match(line):
-            skipped += 1
-            lines.append(";" + line)  # a leading ';' comments the entry out
-        else:
-            lines.append(line)
-    fd, list_path = tempfile.mkstemp(suffix=".list", prefix="pgrestore_")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
-    return list_path, skipped
-
-
-_SKIP_SQL = re.compile(
-    rb"^(ALTER\s[^;]*\sOWNER\s+TO\s|GRANT\s|REVOKE\s|ALTER\s+DEFAULT\s+PRIVILEGES\s|"
-    rb"SET\s+SESSION\s+AUTHORIZATION\s|COMMENT\s+ON\s+EXTENSION\s)",
-    re.IGNORECASE,
+from engine import Engine
+from pgcore import (
+    APP_AUTHOR,
+    APP_NAME,
+    APP_VERSION,
+    BACKUP_CONTENT,
+    BACKUP_FORMATS,
+    FORMAT_LABELS,
+    IS_WIN,
+    URL_PLACEHOLDER,
+    default_backup_dir,
+    detect_format,
+    human_size,
+    is_remote,
+    load_settings,
+    locate_tool,
+    mask,
+    normalize_backup_name,
+    path_size,
+    provider_info,
+    resource_path,
+    reveal_in_folder,
+    save_settings,
+    settings_path,
+    suggest_backup_name,
+    tools_summary,
 )
-_COPY_FROM_STDIN = re.compile(rb"^COPY\s.+\sFROM\s+stdin", re.IGNORECASE)
-_CREATE_SCHEMA = re.compile(rb"^(CREATE\s+SCHEMA\s+)(?!IF\s+NOT\s+EXISTS)", re.IGNORECASE)
+
+# ------------------------------------------------------------------ look
+# Every colour is a (light, dark) pair: CustomTkinter picks the right one for the current theme.
+
+BG = ("#f3f4f8", "#0c0e13")
+CARD = ("#ffffff", "#151821")
+CARD_BORDER = ("#e2e5ec", "#252a36")
+FIELD = ("#f6f7fb", "#0e1117")
+FIELD_BORDER = ("#d5d9e2", "#2c3342")
+TEXT = ("#0f172a", "#e8ebf2")
+MUTED = ("#64708a", "#8b95a8")
+ACCENT = ("#2563eb", "#3b82f6")
+ACCENT_HOVER = ("#1d4ed8", "#2f6fe3")
+ACCENT_SOFT = ("#e4ebff", "#1a2747")
+HOVER_SOFT = ("#eceff6", "#202534")
+DISABLED_BG = ("#c5cad6", "#2a3040")
+LOG_BG = ("#f7f8fc", "#090b0f")
+OK = ("#15803d", "#4ade80")
+ERR = ("#dc2626", "#f87171")
+WARN = ("#b45309", "#fbbf24")
+
+# plain colours for the log's text tags (tk text tags can't take a pair)
+TAG_COLORS = {
+    "Light": {"err": "#dc2626", "ok": "#15803d", "info": "#2563eb", "warn": "#b45309", "dim": "#64708a"},
+    "Dark": {"err": "#f87171", "ok": "#4ade80", "info": "#7db4ff", "warn": "#fbbf24", "dim": "#8b95a8"},
+}
+
+_FONT = {"ui": "Segoe UI", "mono": "Consolas"}
 
 
-class FilteredSql:
-    """File-like wrapper that drops owner/permission statements from a plain SQL dump.
-
-    Skipped statements are replaced by empty lines, so line numbers in error messages
-    still match the original file. COPY data blocks are never touched.
-    """
-
-    def __init__(self, raw):
-        self.raw = raw
-        self.in_copy = False
-        self.skipping = False
-        self.skipped = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.raw.close()
-
-    def _process(self, line: bytes) -> bytes:
-        if self.in_copy:
-            if line.rstrip(b"\r\n") == b"\\.":
-                self.in_copy = False
-            return line
-        if self.skipping:  # continuation of a multi-line statement being skipped
-            if b";" in line:
-                self.skipping = False
-            return b"\n"
-        if _COPY_FROM_STDIN.match(line):
-            self.in_copy = True
-            return line
-        if _SKIP_SQL.match(line):
-            self.skipped += 1
-            self.skipping = b";" not in line
-            return b"\n"
-        return _CREATE_SCHEMA.sub(rb"\1IF NOT EXISTS ", line, count=1)
-
-    def read(self, size: int = 1 << 20) -> bytes:
-        out, n = [], 0
-        while n < size:
-            line = self.raw.readline()
-            if not line:
-                break
-            res = self._process(line)
-            out.append(res)
-            n += len(res)
-        return b"".join(out)
+def pick_fonts():
+    fams = set(tkfont.families())
+    for f in ("Segoe UI", "SF Pro Text", "Inter", "Helvetica Neue", "Noto Sans", "Arial"):
+        if f in fams:
+            _FONT["ui"] = f
+            break
+    else:
+        _FONT["ui"] = "TkDefaultFont"
+    for f in ("Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Courier New"):
+        if f in fams:
+            _FONT["mono"] = f
+            break
+    else:
+        _FONT["mono"] = "TkFixedFont"
 
 
-def resource_path(*parts: str) -> str:
-    """Path to a bundled resource (works from source and from the PyInstaller build)."""
-    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
-    return os.path.join(base, *parts)
+_font_cache = {}
 
 
-def tool_dirs() -> list:
-    """Folders (next to the app) where bundled PostgreSQL tools are looked up."""
-    base = app_dir()
-    return [
-        os.path.join(base, "pgsql", "bin"),
-        os.path.join(base, "pgsql"),
-        os.path.join(base, "bin"),
-        base,
-    ]
+def F(size=13, bold=False, mono=False):
+    key = (size, bold, mono)
+    if key not in _font_cache:
+        _font_cache[key] = ctk.CTkFont(family=_FONT["mono" if mono else "ui"], size=size, weight="bold" if bold else "normal")
+    return _font_cache[key]
 
 
-def locate_tool(name: str):
-    """Return (path, source) where source is 'bundled' or 'system'; (None, None) if missing."""
-    for d in tool_dirs():
-        exe = shutil.which(name, path=d)
-        if exe:
-            return exe, "bundled"
-    exe = shutil.which(name)
-    if exe:
-        return exe, "system"
-    return None, None
+def configure_theme():
+    """Override CustomTkinter's default blue theme with our palette."""
+    T = ctk.ThemeManager.theme
+    T["CTk"]["fg_color"] = BG
+    T["CTkToplevel"]["fg_color"] = BG
+    T["CTkFrame"].update(corner_radius=14, border_width=0, fg_color=CARD, border_color=CARD_BORDER)
+    T["CTkButton"].update(
+        corner_radius=9, border_width=0, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        border_color=FIELD_BORDER, text_color=("#ffffff", "#ffffff"), text_color_disabled=("#eef0f5", "#6b7385"),
+    )
+    T["CTkLabel"].update(text_color=TEXT)
+    T["CTkEntry"].update(
+        corner_radius=9, border_width=1, fg_color=FIELD, border_color=FIELD_BORDER,
+        text_color=TEXT, placeholder_text_color=MUTED,
+    )
+    T["CTkSwitch"].update(
+        fg_color=("#aab3c5", "#3a4256"), progress_color=ACCENT, button_color=("#ffffff", "#e8ebf2"),
+        button_hover_color=("#f1f3f8", "#ffffff"), text_color=TEXT, text_color_disabled=MUTED, border_width=3,
+    )
+    T["CTkProgressBar"].update(fg_color=("#dfe3ec", "#252a36"), progress_color=ACCENT)
+    T["CTkSegmentedButton"].update(
+        corner_radius=10, border_width=3, fg_color=("#e3e6ee", "#1b1f2a"), selected_color=ACCENT,
+        selected_hover_color=ACCENT_HOVER, unselected_color=("#e3e6ee", "#1b1f2a"),
+        unselected_hover_color=("#d6dae5", "#252a38"), text_color=("#1e293b", "#cdd3df"),
+        text_color_disabled=MUTED,
+    )
+    # selected segment text is white on the accent colour: set per widget (see seg_style)
+    T["CTkOptionMenu"].update(
+        corner_radius=9, fg_color=FIELD, button_color=FIELD_BORDER, button_hover_color=("#c3c9d6", "#3a4256"),
+        text_color=TEXT, text_color_disabled=MUTED,
+    )
+    T["DropdownMenu"].update(fg_color=CARD, hover_color=HOVER_SOFT, text_color=TEXT)
+    T["CTkTextbox"].update(
+        corner_radius=10, border_width=0, fg_color=LOG_BG, text_color=TEXT,
+        scrollbar_button_color=("#c3c9d6", "#343b4c"), scrollbar_button_hover_color=("#a9b0c0", "#4a5368"),
+    )
+    T["CTkScrollbar"].update(button_color=("#c3c9d6", "#343b4c"), button_hover_color=("#a9b0c0", "#4a5368"))
 
 
-def find_tool(name: str) -> str:
-    exe, _ = locate_tool(name)
-    if not exe:
-        raise RuntimeError(
-            f"'{name}' was not found.\n\n"
-            "Copy the PostgreSQL client tools into the 'pgsql\\bin' folder next to this app "
-            "(psql.exe, pg_restore.exe and all the .dll files from the same bin folder)."
-        )
-    return exe
+# --------------------------------------------------------------- widgets
 
 
-def tool_env(extra: dict = None) -> dict:
-    """Environment for child processes: bundled tool folders first on PATH."""
-    env = os.environ.copy()
-    dirs = [d for d in tool_dirs() if os.path.isdir(d)]
-    env["PATH"] = os.pathsep.join(dirs + [env.get("PATH", "")])
-    env.setdefault("PGCONNECT_TIMEOUT", "30")  # cloud databases can take a while to wake up
-    if extra:
-        env.update(extra)
-    return env
+def primary_button(master, text, command, width=0, **kw):
+    return ctk.CTkButton(master, text=text, command=command, height=40, width=width, font=F(13, True), **kw)
 
 
-def tools_status() -> str:
-    found = {n: locate_tool(n) for n in ("psql", "pg_restore")}
-    missing = [n for n, (p, _) in found.items() if not p]
-    if missing:
-        return "⚠ PostgreSQL tools missing (" + ", ".join(missing) + ") - put them in the 'pgsql\\bin' folder next to this app."
-    sources = {s for _, s in found.values()}
-    if sources == {"bundled"}:
-        return "✔ Using the bundled PostgreSQL tools (pgsql\\bin)."
-    if sources == {"system"}:
-        return "ℹ Using PostgreSQL tools found on the system PATH."
-    return "ℹ Using a mix of bundled and system PostgreSQL tools."
+def ghost_button(master, text, command, width=0, height=36, **kw):
+    return ctk.CTkButton(
+        master, text=text, command=command, width=width, height=height, font=F(13),
+        fg_color="transparent", hover_color=HOVER_SOFT, border_width=1, border_color=FIELD_BORDER,
+        text_color=TEXT, text_color_disabled=MUTED, **kw,
+    )
 
 
-def detect_format(path: str) -> str:
-    """directory | custom | tar | gzip-sql | sql"""
-    if os.path.isdir(path):
-        return "directory"
-    with open(path, "rb") as f:
-        head = f.read(512)
-    if head.startswith(b"PGDMP"):
-        return "custom"
-    if head[:2] == b"\x1f\x8b":
-        return "gzip-sql"
-    if len(head) >= 262 and head[257:262] == b"ustar":
-        return "tar"
-    return "sql"
+def text_label(master, text="", size=13, bold=False, color=TEXT, **kw):
+    return ctk.CTkLabel(master, text=text, font=F(size, bold), text_color=color, anchor="w", justify="left", **kw)
 
 
-# --------------------------------------------------------------------- app
+def autowrap(label, container, pad=0):
+    """Keep a label's wrap width in step with the width of its container."""
+    def _resize(event):
+        label.configure(wraplength=max(120, int(event.width / max(label._get_widget_scaling(), 0.1)) - pad))
+    container.bind("<Configure>", _resize, add="+")
 
 
-class App(tk.Tk):
+def divider(master):
+    return ctk.CTkFrame(master, height=1, fg_color=CARD_BORDER, corner_radius=0)
+
+
+class Card(ctk.CTkFrame):
+    def __init__(self, master, **kw):
+        super().__init__(master, fg_color=CARD, border_color=CARD_BORDER, border_width=1, corner_radius=14, **kw)
+
+
+def apply_icons(win, ui_dark: bool):
+    """Window / taskbar icon: a dark tile with a white elephant while the UI is light,
+    a white tile with a dark elephant while the UI is dark (so it always stands out)."""
+    try:
+        if IS_WIN and not getattr(win, "_ico_set", False):
+            win.iconbitmap(resource_path("assets", "app.ico"))  # also stops CustomTkinter swapping in its own icon
+            win._ico_set = True
+        src = Image.open(resource_path("assets", "icon_light.png" if ui_dark else "icon_dark.png")).convert("RGBA")
+        win._icon_imgs = [ImageTk.PhotoImage(src.resize((s, s), Image.LANCZOS)) for s in (256, 64, 32, 16)]
+        win.iconphoto(True, *win._icon_imgs)
+    except Exception:  # noqa: BLE001  - the icon is cosmetic; never block the window
+        pass
+
+
+KIND_STYLE = {  # glyph, colour, soft background
+    "success": ("✓", OK, ("#dcfce7", "#12301f")),
+    "error": ("✕", ERR, ("#fee2e2", "#3a1618")),
+    "warning": ("!", WARN, ("#fef3c7", "#38280a")),
+    "question": ("?", ACCENT, ACCENT_SOFT),
+    "info": ("i", ACCENT, ACCENT_SOFT),
+}
+
+
+class Dialog(ctk.CTkToplevel):
+    """A themed message box. `buttons` is a list of (label, value, style) with style
+    'primary', 'danger' or 'secondary'. The value of the clicked button is stored in .result."""
+
+    def __init__(self, parent, kind, heading, body="", buttons=(("OK", True, "primary"),)):
+        super().__init__(parent)
+        self.result = None
+        self.title(APP_NAME)
+        self.resizable(False, False)
+        self.configure(fg_color=BG)
+        glyph, color, soft = KIND_STYLE.get(kind, KIND_STYLE["info"])
+
+        wrap = ctk.CTkFrame(self, fg_color=CARD, corner_radius=0)
+        wrap.pack(fill="both", expand=True)
+        top = ctk.CTkFrame(wrap, fg_color="transparent")
+        top.pack(fill="both", expand=True, padx=24, pady=(22, 10))
+        badge = ctk.CTkFrame(top, width=44, height=44, corner_radius=22, fg_color=soft)
+        badge.pack(side="left", anchor="n", padx=(0, 16))
+        badge.pack_propagate(False)
+        ctk.CTkLabel(badge, text=glyph, font=F(20, True), text_color=color).place(relx=0.5, rely=0.5, anchor="center")
+        col = ctk.CTkFrame(top, fg_color="transparent")
+        col.pack(side="left", fill="both", expand=True)
+        text_label(col, heading, 16, True, wraplength=360).pack(anchor="w", pady=(2, 4))
+        if body:
+            text_label(col, body, 13, color=MUTED, wraplength=360).pack(anchor="w")
+
+        bar = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        bar.pack(fill="x")
+        inner = ctk.CTkFrame(bar, fg_color="transparent")
+        inner.pack(fill="x", padx=20, pady=14)
+        default = None
+        for label, value, style in reversed(buttons):
+            cmd = lambda v=value: self._close(v)  # noqa: E731
+            if style == "secondary":
+                b = ghost_button(inner, label, cmd, width=100, height=38)
+            else:
+                b = primary_button(inner, label, cmd, width=110, **({"fg_color": ERR, "hover_color": ("#b91c1c", "#dc2626")} if style == "danger" else {}))
+                default = default or b
+            b.pack(side="right", padx=(8, 0))
+        self.bind("<Escape>", lambda _e: self._close(None))
+        self.bind("<Return>", lambda _e: default.invoke() if default else None)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._close(None))
+
+        self.update_idletasks()
+        sc = self._get_window_scaling()
+        w, h = 480, int(self.winfo_reqheight() / sc) + 2
+        px, py = parent.winfo_rootx(), parent.winfo_rooty()
+        pw, ph = parent.winfo_width(), parent.winfo_height()
+        x = int(px + (pw - w * sc) / 2)
+        y = int(py + (ph - h * sc) / 3)
+        self.geometry(f"{w}x{h}")
+        self.wm_geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.transient(parent)
+        self.after(60, self._take_focus)
+        self.after(250, lambda: apply_icons(self, ctk.get_appearance_mode() == "Dark"))
+
+    def _take_focus(self):
+        try:
+            self.lift()
+            self.focus_force()
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _close(self, value):
+        self.result = value
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+    @classmethod
+    def ask(cls, parent, kind, heading, body="", buttons=(("OK", True, "primary"),)):
+        dlg = cls(parent, kind, heading, body, buttons)
+        parent.wait_window(dlg)
+        return dlg.result
+
+
+# ------------------------------------------------------------------- app
+
+
+class App(ctk.CTk):
     def __init__(self):
-        super().__init__()
-        self.title("PG Restore — by AziF")
-        self.geometry("780x640")
-        self.minsize(660, 540)
-        self.configure(bg=BG)
-        self._set_window_icon()
+        self.settings = load_settings()
+        mode = self.settings.get("appearance", "System")
+        if mode not in ("System", "Light", "Dark"):
+            mode = "System"
+        ctk.set_appearance_mode(mode)
+        configure_theme()
+        super().__init__(fg_color=BG)
+        pick_fonts()
+        self.title(f"{APP_NAME} — by {APP_AUTHOR}")
 
         self.q: "queue.Queue[tuple]" = queue.Queue()
-        self.proc = None
-        self.cancelled = False
+        self.engine = Engine(self.q.put)
         self.busy = False
-        self.err_lines = []
-        self.conn_env = {}
-        self._filter = None
         self._cloud_touched = False
+        self._out_touched = False
+        self._shown_mode = None
 
-        self.path_var = tk.StringVar()
+        s = self.settings
         self.url_var = tk.StringVar()
+        self.show_var = tk.BooleanVar(value=False)
+        self.path_var = tk.StringVar()
         self.clean_var = tk.BooleanVar(value=False)
         self.keep_var = tk.BooleanVar(value=False)
         self.cloud_var = tk.BooleanVar(value=False)
-        self.show_var = tk.BooleanVar(value=False)
+        self.fmt_var = tk.StringVar()
+        self.content_var = tk.StringVar()
+        self.portable_var = tk.BooleanVar(value=bool(s.get("portable", True)))
+        self.out_var = tk.StringVar()
+        self._backup_dir = s.get("backup_dir") if os.path.isdir(s.get("backup_dir", "")) else default_backup_dir()
 
-        self._style()
         self._build()
-        self.after(100, self._poll)
+        self._place_window()
+        self._on_mode(s.get("mode", "Restore") if s.get("mode") in ("Restore", "Backup") else "Restore")
+        self._on_appearance()
+        self.after(300, lambda: apply_icons(self, ctk.get_appearance_mode() == "Dark"))
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(60, self._poll)
+        threading.Thread(target=lambda: self.q.put(("tools",) + tools_summary()), daemon=True).start()
 
-    def _set_window_icon(self):
+    def report_callback_exception(self, exc, val, tb):
+        text = log_crash(exc, val, tb)
         try:
-            if IS_WIN:
-                self.iconbitmap(resource_path("assets", "app.ico"))
-            else:
-                self._icon_img = tk.PhotoImage(file=resource_path("assets", "icon.png"))
-                self.iconphoto(True, self._icon_img)
-        except tk.TclError:
-            pass  # icon is cosmetic; never block startup
-
-    # ------------------------------------------------------------- styling
-    def _style(self):
-        st = ttk.Style(self)
-        try:
-            st.theme_use("vista" if IS_WIN else "clam")
-        except tk.TclError:
+            self._append_log([("Unexpected error (saved to crash.log):\n" + text.strip().splitlines()[-1], "err")])
+        except Exception:  # noqa: BLE001
             pass
-        st.configure("TFrame", background=BG)
-        st.configure("Card.TLabelframe", background=BG)
-        st.configure("Card.TLabelframe.Label", background=BG, font=("Segoe UI" if IS_WIN else "TkDefaultFont", 10, "bold"))
-        st.configure("TLabel", background=BG)
-        st.configure("TCheckbutton", background=BG)
-        st.configure("Title.TLabel", font=("Segoe UI" if IS_WIN else "TkDefaultFont", 18, "bold"))
-        st.configure("Sub.TLabel", foreground="#555")
-        st.configure("Warn.TLabel", foreground="#b45309")
 
-    # -------------------------------------------------------------- layout
-    def _build(self):
-        root = ttk.Frame(self, padding=18)
-        root.pack(fill="both", expand=True)
+    # ----------------------------------------------------------- window
+    def _place_window(self):
+        self.update_idletasks()
+        sc = self._get_window_scaling()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        # tall enough to show the whole left column, if the screen allows it
+        need = (self._head.winfo_reqheight() + self._foot.winfo_reqheight() + self.left.winfo_reqheight() + 56) / sc + 46
+        w = min(1120, int(sw / sc) - 60)
+        h = int(min(max(need, 640), 800, int(sh / sc) - 110))
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(940, w), min(600, h))
+        x = int((sw - w * sc) / 2)
+        y = max(8, int((sh - h * sc) / 3))
+        self.wm_geometry(f"+{x}+{y}")
 
-        head = ttk.Frame(root)
-        head.pack(fill="x", pady=(0, 12))
+    def _sync_scrollbar(self, _event=None):
+        """Show the left column's scrollbar only when its content doesn't fit."""
         try:
-            self.logo_img = tk.PhotoImage(file=resource_path("assets", "logo_header.png"))
-            ttk.Label(head, image=self.logo_img).pack(side="left", padx=(0, 14))
-        except tk.TclError:
-            pass  # logo is cosmetic
-        titles = ttk.Frame(head)
-        titles.pack(side="left")
-        trow = ttk.Frame(titles)
-        trow.pack(anchor="w")
-        ttk.Label(trow, text="PG Restore", style="Title.TLabel").pack(side="left")
-        ttk.Label(trow, text="by AziF", style="Sub.TLabel").pack(side="left", padx=(10, 0), pady=(10, 0))
-        ttk.Label(
-            titles,
-            text="Restore a PostgreSQL database from a .sql or .dump backup.",
-            style="Sub.TLabel",
-        ).pack(anchor="w")
+            need = self.left.winfo_reqheight()
+            have = self.left._parent_canvas.winfo_height()
+            if need > have + 2:
+                self.left._scrollbar.grid()
+            else:
+                self.left._scrollbar.grid_remove()
+        except (tk.TclError, AttributeError):
+            pass
 
-        # 1. Backup file
-        f1 = ttk.LabelFrame(root, text=" 1 · Backup file ", style="Card.TLabelframe", padding=10)
-        f1.pack(fill="x", pady=(0, 10))
-        f1.columnconfigure(0, weight=1)
-        ttk.Entry(f1, textvariable=self.path_var).grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ttk.Button(f1, text="Browse file…", command=self._browse_file).grid(row=0, column=1, padx=(0, 6))
-        ttk.Button(f1, text="Folder…", command=self._browse_dir).grid(row=0, column=2)
-        self.fmt_label = ttk.Label(f1, text="Supported: .sql, .sql.gz, .dump / .backup (custom, tar, directory)", style="Sub.TLabel")
-        self.fmt_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    # ----------------------------------------------------------- layout
+    def _build(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
+
+        # header ---------------------------------------------------------
+        head = self._head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=26, pady=(18, 12))
+        head.columnconfigure(1, weight=1)
+        try:
+            logo = ctk.CTkImage(
+                light_image=Image.open(resource_path("assets", "logo_dark.png")),
+                dark_image=Image.open(resource_path("assets", "logo_light.png")),
+                size=(55, 44),
+            )
+            ctk.CTkLabel(head, image=logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 16))
+        except OSError:
+            pass
+        trow = ctk.CTkFrame(head, fg_color="transparent")
+        trow.grid(row=0, column=1, sticky="sw")
+        text_label(trow, APP_NAME, 24, True).pack(side="left")
+        text_label(trow, f"by {APP_AUTHOR}", 12, color=MUTED).pack(side="left", padx=(10, 0), pady=(8, 0))
+        text_label(head, "Restore and back up PostgreSQL databases, local or in the cloud.", 13, color=MUTED).grid(
+            row=1, column=1, sticky="nw"
+        )
+        theme_box = ctk.CTkFrame(head, fg_color="transparent")
+        theme_box.grid(row=0, column=2, rowspan=2, sticky="e")
+        text_label(theme_box, "Theme", 11, color=MUTED).pack(anchor="e", pady=(0, 2))
+        self.theme_seg = ctk.CTkSegmentedButton(
+            theme_box, values=["Light", "Dark", "System"], command=self._on_theme, height=32, font=F(12),
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+        )
+        self.theme_seg.set(self.settings.get("appearance") if self.settings.get("appearance") in ("Light", "Dark") else "System")
+        self.theme_seg.pack(anchor="e")
+
+        # two columns: controls on the left, activity on the right ---------
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.grid(row=1, column=0, sticky="nsew", padx=26)
+        main.columnconfigure(0, weight=3, minsize=500)
+        main.columnconfigure(1, weight=2, minsize=340)
+        main.rowconfigure(0, weight=1)
+        # scrollable, so nothing is ever cut off on a short screen (the scrollbar hides itself when not needed)
+        leftcol = ctk.CTkFrame(main, fg_color="transparent")
+        leftcol.grid(row=0, column=0, sticky="nsew", padx=(0, 7))
+        leftcol.columnconfigure(0, weight=1)
+        leftcol.rowconfigure(0, weight=1)
+        left = self.left = ctk.CTkScrollableFrame(leftcol, fg_color="transparent", corner_radius=0, border_width=0)
+        left.grid(row=0, column=0, sticky="nsew")
+        left.columnconfigure(0, weight=1)
+        self.action_bar = ctk.CTkFrame(leftcol, fg_color="transparent")  # always visible, even when the form scrolls
+        self.action_bar.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+        self.restore_btn = primary_button(self.action_bar, "Restore database", self._on_restore, width=200)
+        self.backup_btn = primary_button(self.action_bar, "Back up database", self._on_backup, width=200)
+        left._parent_canvas.bind("<Configure>", self._sync_scrollbar, add="+")
+        left.bind("<Configure>", self._sync_scrollbar, add="+")
+        right = Card(main)
+        right.grid(row=0, column=1, sticky="nsew", padx=(7, 0))
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(3, weight=1)
+
+        # database connection ------------------------------------------------
+        conn = Card(left)
+        conn.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        conn.columnconfigure(0, weight=1)
+        top = ctk.CTkFrame(conn, fg_color="transparent")
+        top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=18, pady=(14, 8))
+        top.columnconfigure(0, weight=1)
+        self.db_title = text_label(top, "Target database", 14, True)
+        self.db_title.grid(row=0, column=0, sticky="w")
+        self.chip = ctk.CTkLabel(top, text="", font=F(11, True), text_color=ACCENT, fg_color=ACCENT_SOFT, corner_radius=7, height=22)
+        self.chip.grid(row=0, column=1, sticky="e")
+        self.chip.grid_remove()
+        self.url_entry = ctk.CTkEntry(conn, textvariable=self.url_var, show="•", height=40, font=F(13))
+        self.url_entry.grid(row=1, column=0, sticky="ew", padx=(18, 8))
+        self.show_btn = ghost_button(conn, "Show", self._toggle_show, width=60, height=40)
+        self.show_btn.grid(row=1, column=1, padx=(0, 8))
+        self.test_btn = ghost_button(conn, "Test", self._on_test, width=64, height=40)
+        self.test_btn.grid(row=1, column=2, padx=(0, 18))
+        self.url_hint = text_label(conn, URL_PLACEHOLDER, 12, color=MUTED)
+        self.url_hint.grid(row=2, column=0, columnspan=3, sticky="ew", padx=18, pady=(8, 14))
+        autowrap(self.url_hint, conn, 36)
+        self.url_var.trace_add("write", lambda *_: self._on_url_change())
+
+        # mode switch ------------------------------------------------------------
+        self.mode_seg = ctk.CTkSegmentedButton(
+            left, values=["Restore", "Backup"], command=self._on_mode, height=40, font=F(14, True),
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+        )
+        self.mode_seg.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+
+        # restore / backup panels (same cell, one visible at a time) -----------
+        panel = ctk.CTkFrame(left, fg_color="transparent")
+        panel.grid(row=2, column=0, sticky="new")
+        panel.columnconfigure(0, weight=1)
+        self._build_restore(panel)
+        self._build_backup(panel)
+
+        # activity: status, progress, log -------------------------------------
+        hdr = ctk.CTkFrame(right, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=18, pady=(14, 8))
+        hdr.columnconfigure(0, weight=1)
+        text_label(hdr, "Activity", 14, True).grid(row=0, column=0, sticky="w")
+        ghost_button(hdr, "Clear", self._clear_log, width=60, height=28).grid(row=0, column=1, padx=(0, 6))
+        ghost_button(hdr, "Copy log", self._copy_log, width=80, height=28).grid(row=0, column=2)
+        stat = ctk.CTkFrame(right, fg_color="transparent")
+        stat.grid(row=1, column=0, sticky="ew", padx=18)
+        stat.columnconfigure(0, weight=1)
+        self.status = text_label(stat, "Ready.", 13, color=MUTED)
+        self.status.grid(row=0, column=0, sticky="ew")
+        autowrap(self.status, stat, 100)
+        self.cancel_btn = ghost_button(stat, "Cancel", self._on_cancel, width=84, height=30)
+        self.cancel_btn.grid(row=0, column=1, padx=(10, 0))
+        self.cancel_btn.grid_remove()
+        self.progress = ctk.CTkProgressBar(right, height=6, mode="determinate")
+        self.progress.set(0)
+        self.progress.grid(row=2, column=0, sticky="ew", padx=18, pady=(8, 10))
+        self.log = ctk.CTkTextbox(right, wrap="word", font=F(12, mono=True), activate_scrollbars=True)
+        self.log.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 10))
+        self.log.configure(state="disabled")
+
+        # footer -----------------------------------------------------------------
+        foot = self._foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=2, column=0, sticky="ew", padx=30, pady=(10, 12))
+        self.tools_label = text_label(foot, "Checking PostgreSQL tools…", 12, color=MUTED)
+        self.tools_label.pack(side="left")
+        text_label(foot, f"v{APP_VERSION}", 12, color=MUTED).pack(side="right")
+
+    def _option(self, parent, row, title, desc, variable, command=None):
+        sw = ctk.CTkSwitch(
+            parent, text=title, variable=variable, command=command, font=F(13, True),
+            switch_width=40, switch_height=20,
+        )
+        sw.grid(row=row, column=0, columnspan=3, sticky="w", padx=18, pady=(12, 0))
+        d = text_label(parent, desc, 12, color=MUTED)
+        d.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=(66, 18), pady=(1, 0))
+        autowrap(d, parent, 86)
+        return sw
+
+    def _build_restore(self, parent):
+        c = self.restore_card = Card(parent)
+        c.grid(row=0, column=0, sticky="ew")
+        c.columnconfigure(0, weight=1)
+        text_label(c, "Backup file", 14, True).grid(row=0, column=0, columnspan=3, sticky="w", padx=18, pady=(14, 8))
+        ctk.CTkEntry(c, textvariable=self.path_var, height=40, font=F(13)).grid(row=1, column=0, sticky="ew", padx=(18, 8))
+        ghost_button(c, "Browse…", self._browse_file, width=88, height=40).grid(row=1, column=1, padx=(0, 8))
+        ghost_button(c, "Folder…", self._browse_dir, width=80, height=40).grid(row=1, column=2, padx=(0, 18))
+        self.fmt_label = text_label(c, "Supported: .sql, .sql.gz, .dump / .backup (custom, tar, directory)", 12, color=MUTED)
+        self.fmt_label.grid(row=2, column=0, columnspan=3, sticky="ew", padx=18, pady=(8, 0))
+        autowrap(self.fmt_label, c, 36)
         self.path_var.trace_add("write", lambda *_: self._update_format())
 
-        # 2. Database
-        f2 = ttk.LabelFrame(root, text=" 2 · Target database ", style="Card.TLabelframe", padding=10)
-        f2.pack(fill="x", pady=(0, 10))
-        f2.columnconfigure(0, weight=1)
-        self.url_entry = ttk.Entry(f2, textvariable=self.url_var, show="•")
-        self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        ttk.Checkbutton(f2, text="Show", variable=self.show_var, command=self._toggle_show).grid(row=0, column=1)
-        self.url_hint = ttk.Label(f2, text=URL_PLACEHOLDER, style="Sub.TLabel", wraplength=640, justify="left")
-        self.url_hint.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        self.url_var.trace_add("write", lambda *_: self._update_url_hint())
-
-        # Options
-        f3 = ttk.Frame(root)
-        f3.pack(fill="x", pady=(0, 10))
-        ttk.Checkbutton(
-            f3,
-            text="Drop existing objects before restoring (dump files only)",
-            variable=self.clean_var,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            f3,
-            text="Cloud-friendly restore: skip owners, permissions & extension comments (Supabase, Neon, Aiven…)",
-            variable=self.cloud_var,
-            command=lambda: setattr(self, "_cloud_touched", True),
-        ).pack(anchor="w", pady=(4, 0))
-        ttk.Checkbutton(
-            f3,
-            text="Ignore errors and continue (not all-or-nothing; use when owners/roles don't match)",
-            variable=self.keep_var,
-        ).pack(anchor="w", pady=(4, 0))
-
-        # Buttons
-        bar = ttk.Frame(root)
-        bar.pack(fill="x", pady=(0, 8))
-        self.test_btn = ttk.Button(bar, text="Test connection", command=self._on_test)
-        self.test_btn.pack(side="left")
-        self.copy_btn = ttk.Button(bar, text="Copy log", command=self._copy_log)
-        self.copy_btn.pack(side="left", padx=(8, 0))
-        self.cancel_btn = ttk.Button(bar, text="Cancel", command=self._on_cancel, state="disabled")
-        self.cancel_btn.pack(side="right")
-        self.restore_btn = tk.Button(
-            bar,
-            text="Restore database",
-            command=self._on_restore,
-            bg=ACCENT,
-            fg="white",
-            activebackground=ACCENT_HOVER,
-            activeforeground="white",
-            relief="flat",
-            bd=0,
-            padx=18,
-            pady=6,
-            cursor="hand2",
-            font=("Segoe UI" if IS_WIN else "TkDefaultFont", 10, "bold"),
+        self._option(c, 3, "Drop existing objects first", "Cleans the target before restoring. Dump files only.", self.clean_var)
+        self._option(
+            c, 5, "Cloud-friendly restore",
+            "Skips owners and permissions that managed databases refuse. Automatic for remote hosts.",
+            self.cloud_var, lambda: setattr(self, "_cloud_touched", True),
         )
-        self.restore_btn.pack(side="right", padx=8)
-
-        # Progress + status
-        self.progress = ttk.Progressbar(root, mode="indeterminate")
-        self.progress.pack(fill="x")
-        self.status = ttk.Label(root, text="Ready.", style="Sub.TLabel")
-        self.status.pack(anchor="w", pady=(4, 8))
-
-        # Log
-        self.log = scrolledtext.ScrolledText(
-            root, height=12, state="disabled", wrap="word",
-            font=("Consolas" if IS_WIN else "TkFixedFont", 9),
-            bg="#111827", fg="#e5e7eb", relief="flat", padx=8, pady=8,
+        self._option(
+            c, 7, "Ignore errors and continue",
+            "Keeps going when a statement fails. Nothing is rolled back.",
+            self.keep_var,
         )
-        self.log.pack(fill="both", expand=True)
-        self.log.tag_config("err", foreground="#f87171")
-        self.log.tag_config("ok", foreground="#4ade80")
-        self.log.tag_config("info", foreground="#93c5fd")
+        ctk.CTkFrame(c, height=14, fg_color="transparent").grid(row=9, column=0)
 
-        self.tools_label = ttk.Label(root, text=tools_status(), style="Sub.TLabel")
-        self.tools_label.pack(anchor="w", pady=(6, 0))
+    def _build_backup(self, parent):
+        c = self.backup_card = Card(parent)
+        c.grid(row=0, column=0, sticky="ew")
+        c.columnconfigure(0, weight=1)
+        c.columnconfigure(1, weight=1)
+
+        self._fmt_by_label = {v[0]: k for k, v in BACKUP_FORMATS.items()}
+        self._content_by_label = {v[0]: k for k, v in BACKUP_CONTENT.items()}
+        saved_fmt = self.settings.get("backup_format", "custom")
+        if saved_fmt not in BACKUP_FORMATS:
+            saved_fmt = "custom"
+        self.fmt_var.set(BACKUP_FORMATS[saved_fmt][0])
+        self.content_var.set(BACKUP_CONTENT["all"][0])
+
+        text_label(c, "Format", 12, True, MUTED).grid(row=0, column=0, sticky="w", padx=(18, 8), pady=(14, 4))
+        text_label(c, "Include", 12, True, MUTED).grid(row=0, column=1, sticky="w", padx=(8, 18), pady=(14, 4))
+        self.fmt_menu = ctk.CTkOptionMenu(
+            c, values=[v[0] for v in BACKUP_FORMATS.values()], variable=self.fmt_var, command=self._on_fmt_change,
+            height=40, font=F(13), dropdown_font=F(13), anchor="w",
+        )
+        self.fmt_menu.grid(row=1, column=0, sticky="ew", padx=(18, 8))
+        self.content_menu = ctk.CTkOptionMenu(
+            c, values=[v[0] for v in BACKUP_CONTENT.values()], variable=self.content_var,
+            height=40, font=F(13), dropdown_font=F(13), anchor="w",
+        )
+        self.content_menu.grid(row=1, column=1, sticky="ew", padx=(8, 18))
+        self.fmt_desc = text_label(c, "", 12, color=MUTED)
+        self.fmt_desc.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(8, 0))
+        autowrap(self.fmt_desc, c, 36)
+
+        self.portable_sw = ctk.CTkSwitch(
+            c, text="Portable backup", variable=self.portable_var, font=F(13, True), switch_width=40, switch_height=20
+        )
+        self.portable_sw.grid(row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 0))
+        d = text_label(c, "Skips owners and permissions, so it restores cleanly on any server.", 12, color=MUTED)
+        d.grid(row=4, column=0, columnspan=2, sticky="ew", padx=(66, 18), pady=(1, 0))
+        autowrap(d, c, 86)
+
+        divider(c).grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 0))
+        text_label(c, "Save as", 12, True, MUTED).grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(12, 4))
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=18)
+        row.columnconfigure(0, weight=1)
+        self.out_entry = ctk.CTkEntry(row, textvariable=self.out_var, height=40, font=F(13))
+        self.out_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.out_entry.bind("<KeyRelease>", lambda _e: setattr(self, "_out_touched", True))
+        ghost_button(row, "Browse…", self._browse_save, width=88, height=40).grid(row=0, column=1)
+
+        ctk.CTkFrame(c, height=14, fg_color="transparent").grid(row=8, column=0)
+        self._on_fmt_change(self.fmt_var.get(), save=False)
+
+    # --------------------------------------------------------- appearance
+    def _on_theme(self, value):
+        ctk.set_appearance_mode(value)
+        self.settings["appearance"] = value
+        save_settings(self.settings)
+        self._on_appearance()
+
+    def _on_appearance(self):
+        """Things CustomTkinter can't recolour by itself: log text tags and the window icon."""
+        mode = ctk.get_appearance_mode()
+        self._shown_mode = mode
+        for tag, col in TAG_COLORS[mode].items():
+            self.log.tag_config(tag, foreground=col)
+        apply_icons(self, mode == "Dark")
 
     # ------------------------------------------------------------ UI utils
+    def _on_mode(self, value):
+        self.mode_seg.set(value)
+        self.restore_btn.pack_forget()
+        self.backup_btn.pack_forget()
+        (self.restore_btn if value == "Restore" else self.backup_btn).pack(side="right")
+        if value == "Restore":
+            self.backup_card.grid_remove()
+            self.restore_card.grid()
+            self.db_title.configure(text="Target database")
+        else:
+            self.restore_card.grid_remove()
+            self.backup_card.grid()
+            self.db_title.configure(text="Source database")
+            self._refresh_backup_name()
+        self.settings["mode"] = value
+        save_settings(self.settings)
+
     def _toggle_show(self):
-        self.url_entry.config(show="" if self.show_var.get() else "•")
+        show = not self.show_var.get()
+        self.show_var.set(show)
+        self.url_entry.configure(show="" if show else "•")
+        self.show_btn.configure(text="Hide" if show else "Show")
+
+    def _on_url_change(self):
+        self._update_url_hint()
+        self._refresh_backup_name()
 
     def _update_url_hint(self):
         url = self.url_var.get().strip()
@@ -541,15 +631,14 @@ class App(tk.Tk):
             pass
         remote = bool(url) and is_remote(host)
         name, notes = provider_info(url) if url else (None, [])
-        parts = []
-        if name:
-            parts.append(f"Detected: {name}")
-        if remote:
-            parts.append("SSL will be required")
-        text = " · ".join(parts)
-        if notes:
-            text = (text + "\n" if text else "") + "\n".join(notes)
-        self.url_hint.config(text=text or URL_PLACEHOLDER, style="Warn.TLabel" if notes else "Sub.TLabel")
+        chip = " · ".join(p for p in ((name or ""), "SSL" if remote else "") if p)
+        if chip:
+            self.chip.configure(text=f"  {chip}  ")
+            self.chip.grid()
+        else:
+            self.chip.grid_remove()
+        text = "\n".join(notes) if notes else URL_PLACEHOLDER
+        self.url_hint.configure(text=text, text_color=WARN if notes else MUTED)
         if not self._cloud_touched:  # pre-tick cloud mode for remote hosts until the user decides
             self.cloud_var.set(remote)
 
@@ -559,15 +648,17 @@ class App(tk.Tk):
             return
         self.clipboard_clear()
         self.clipboard_append(text)
-        self.status.config(text="Log copied to the clipboard.")
+        self._set_status("Log copied to the clipboard.")
+
+    def _clear_log(self):
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
 
     def _browse_file(self):
         p = filedialog.askopenfilename(
             title="Select backup file",
-            filetypes=[
-                ("Backups", "*.sql *.gz *.dump *.backup *.tar *.bak"),
-                ("All files", "*.*"),
-            ],
+            filetypes=[("Backups", "*.sql *.gz *.dump *.backup *.tar *.bak"), ("All files", "*.*")],
         )
         if p:
             self.path_var.set(os.path.normpath(p))
@@ -577,305 +668,270 @@ class App(tk.Tk):
         if p:
             self.path_var.set(os.path.normpath(p))
 
+    def _browse_save(self):
+        key = self._fmt_key()
+        cur = self.out_var.get().strip()
+        folder, name = os.path.split(os.path.expanduser(cur))
+        folder = folder if os.path.isdir(folder) else self._backup_dir
+        if key == "directory":
+            p = filedialog.askdirectory(title="Save the backup folder in…", initialdir=folder)
+            if p:
+                self.out_var.set(os.path.join(os.path.normpath(p), name or suggest_backup_name(self.url_var.get().strip(), key)))
+        else:
+            ext = BACKUP_FORMATS[key][1]
+            p = filedialog.asksaveasfilename(
+                title="Save the backup as…", initialdir=folder, initialfile=name or suggest_backup_name(self.url_var.get().strip(), key),
+                defaultextension=ext, filetypes=[(BACKUP_FORMATS[key][3], "*" + ext), ("All files", "*.*")],
+            )
+            if p:
+                self.out_var.set(os.path.normpath(p))
+        self._out_touched = True
+
     def _update_format(self):
         p = self.path_var.get().strip().strip('"')
         if p and os.path.exists(p):
             try:
-                self.fmt_label.config(text=f"Detected format: {detect_format(p)}")
+                fmt = detect_format(p)
+                self.fmt_label.configure(text=f"Detected: {FORMAT_LABELS.get(fmt, fmt)} · {human_size(path_size(p))}", text_color=OK)
                 return
             except OSError:
                 pass
-        self.fmt_label.config(text="Supported: .sql, .sql.gz, .dump / .backup (custom, tar, directory)")
+        self.fmt_label.configure(text="Supported: .sql, .sql.gz, .dump / .backup (custom, tar, directory)", text_color=MUTED)
 
-    def _write_log(self, text: str, tag: str = None):
-        self.log.config(state="normal")
-        self.log.insert("end", text.rstrip("\n") + "\n", tag or ())
+    def _fmt_key(self) -> str:
+        return self._fmt_by_label.get(self.fmt_var.get(), "custom")
+
+    def _on_fmt_change(self, _value=None, save=True):
+        key = self._fmt_key()
+        self.fmt_desc.configure(text=BACKUP_FORMATS[key][2])
+        self._refresh_backup_name(force=True)
+        if save:
+            self.settings["backup_format"] = key
+            save_settings(self.settings)
+
+    def _refresh_backup_name(self, force=False):
+        """Suggest '<folder>/dbname_2026-12-02_0350.dump' until the user types their own path."""
+        if self._out_touched and not force:
+            return
+        key = self._fmt_key()
+        if self._out_touched:  # keep their path, just fix the extension for the new format
+            folder, name = os.path.split(self.out_var.get().strip())
+            self.out_var.set(os.path.join(folder, normalize_backup_name(name or "backup", key)))
+        else:
+            self.out_var.set(os.path.join(self._backup_dir, suggest_backup_name(self.url_var.get().strip(), key)))
+
+    def _set_status(self, text, color=None):
+        self.status.configure(text=text, text_color=color or MUTED)
+
+    def _append_log(self, items):
+        """items: list of (text, tag). One state toggle for the whole batch."""
+        self.log.configure(state="normal")
+        for text, tag in items:
+            self.log.insert("end", text.rstrip("\n") + "\n", tag or ())
+        try:
+            if int(self.log.index("end-1c").split(".")[0]) > 6000:
+                self.log.delete("1.0", "1500.0")
+        except (tk.TclError, ValueError):
+            pass
         self.log.see("end")
-        self.log.config(state="disabled")
+        self.log.configure(state="disabled")
 
     def _set_busy(self, busy: bool, status: str = None):
         self.busy = busy
         state = "disabled" if busy else "normal"
-        self.test_btn.config(state=state)
-        self.restore_btn.config(state=state, bg="#9ca3af" if busy else ACCENT)
-        self.cancel_btn.config(state="normal" if busy else "disabled")
+        for b in (self.test_btn, self.restore_btn, self.backup_btn):
+            b.configure(state=state)
+        for b in (self.restore_btn, self.backup_btn):
+            b.configure(fg_color=DISABLED_BG if busy else ACCENT)
         if busy:
-            self.progress.start(12)
+            self.cancel_btn.configure(state="normal", text="Cancel")
+            self.cancel_btn.grid()
+            self.progress.configure(mode="indeterminate", progress_color=ACCENT)
+            self.progress.start()
         else:
+            self.cancel_btn.grid_remove()
             self.progress.stop()
+            self.progress.configure(mode="determinate")
+            self.progress.set(0)
         if status is not None:
-            self.status.config(text=status)
+            self._set_status(status)
+
+    def _finish_progress(self, ok: bool):
+        self.progress.configure(progress_color=OK if ok else ERR)
+        self.progress.set(1 if ok else 0.0001)
 
     # ------------------------------------------------------- queue polling
     def _poll(self):
+        self.after(60, self._poll)
+        mode = ctk.get_appearance_mode()
+        if mode != self._shown_mode:  # the system theme changed
+            self._on_appearance()
+        logs, done, n = [], None, 0
         try:
-            while True:
+            while n < 500:
                 item = self.q.get_nowait()
+                n += 1
                 kind = item[0]
                 if kind == "log":
-                    text = item[1]
-                    low = text.lower()
-                    tag = "err" if ("error" in low or "fatal" in low) else None
-                    self._write_log(mask(text), tag)
+                    logs.append((mask(item[1]), item[2]))
                 elif kind == "info":
-                    self._write_log(item[1], "info")
+                    logs.append((item[1], "info"))
                 elif kind == "status":
-                    self.status.config(text=item[1])
+                    if self.busy:
+                        self._set_status(item[1])
+                elif kind == "tools":
+                    level, text = item[1], item[2]
+                    self.tools_label.configure(
+                        text=("✔ " if level == "ok" else "⚠ ") + text, text_color=MUTED if level == "ok" else WARN
+                    )
                 elif kind == "done":
-                    ok, title, msg = item[1], item[2], item[3]
-                    self._set_busy(False, msg.splitlines()[0])
-                    self._write_log(msg, "ok" if ok else "err")
-                    (messagebox.showinfo if ok else messagebox.showerror)(title, msg, parent=self)
+                    done = item
         except queue.Empty:
             pass
-        self.after(100, self._poll)
+        if logs:
+            self._append_log(logs)
+        if done:
+            _, ok, title, msg, extra = done
+            head, _, body = msg.partition("\n")
+            self._set_busy(False)
+            self._finish_progress(ok)
+            self._set_status(head, OK if ok else ERR)
+            self._append_log([(msg, "ok" if ok else "err")])
+            self.after(30, lambda: self._notify(ok, title, head, body, extra))
+
+    def _notify(self, ok, title, head, body, extra):
+        if ok:
+            kind = "success"
+        elif title == "Cancelled":
+            kind = "warning"
+        else:
+            kind = "error"
+        buttons = [("Close", None, "primary")]
+        if extra and extra.get("reveal"):
+            buttons.insert(0, ("Show in folder", "reveal", "secondary"))
+        res = Dialog.ask(self, kind, head, body, buttons)
+        if res == "reveal":
+            reveal_in_folder(extra["reveal"])
 
     # ------------------------------------------------------------- actions
-    def _validate(self, need_file: bool):
-        path = self.path_var.get().strip().strip('"').strip("'")
+    def _warn(self, heading, body=""):
+        Dialog.ask(self, "warning", heading, body)
+
+    def _validate_url(self):
         url = self.url_var.get().strip()
-        if need_file:
-            if not path or not os.path.exists(path):
-                messagebox.showwarning("Backup file", "Please choose an existing backup file or folder.", parent=self)
-                return None
         if not url.startswith(("postgresql://", "postgres://")):
-            messagebox.showwarning("Database URL", "The URL must start with postgresql:// or postgres://", parent=self)
+            self._warn("Database URL", "The URL must start with postgresql:// or postgres://")
             return None
-        return os.path.expanduser(path), url
+        return url
 
     def _on_test(self):
-        v = self._validate(need_file=False)
-        if not v:
+        url = self._validate_url()
+        if not url:
             return
-        _, url = v
-        self.cancelled = False
+        self.engine.reset()
         self._set_busy(True, "Testing connection…")
-        threading.Thread(target=self._test_worker, args=(url,), daemon=True).start()
+        threading.Thread(target=self.engine.test, args=(url,), daemon=True).start()
 
     def _on_restore(self):
-        v = self._validate(need_file=True)
-        if not v:
+        url = self._validate_url()
+        if not url:
             return
-        path, url = v
-        clean = self.clean_var.get()
-        keep_going = self.keep_var.get()
-        cloud = self.cloud_var.get()
-        msg = f"Restore\n\n{path}\n\ninto\n\n{mask(url)}\n"
+        path = os.path.expanduser(self.path_var.get().strip().strip('"').strip("'"))
+        if not path or not os.path.exists(path):
+            self._warn("Backup file", "Please choose an existing backup file or folder.")
+            return
+        clean, keep_going, cloud = self.clean_var.get(), self.keep_var.get(), self.cloud_var.get()
+        body = f"{path}\n\ninto\n\n{mask(url)}"
         if clean:
-            msg += "\nExisting objects will be DROPPED first.\n"
+            body += "\n\nExisting objects will be DROPPED first."
         if keep_going:
-            msg += "\nErrors will be ignored and the restore will continue (changes are NOT rolled back).\n"
-        msg += "\nContinue?"
-        if not messagebox.askyesno("Confirm restore", msg, icon="warning", parent=self):
+            body += "\n\nErrors will be ignored and the restore will continue (changes are NOT rolled back)."
+        ans = Dialog.ask(self, "warning", "Restore this backup?", body, [("Cancel", False, "secondary"), ("Restore", True, "primary")])
+        if not ans:
             return
-        self.cancelled = False
+        self.engine.reset()
         self._set_busy(True, "Starting…")
-        threading.Thread(target=self._restore_worker, args=(path, url, clean, keep_going, cloud), daemon=True).start()
+        threading.Thread(target=self.engine.restore, args=(path, url, clean, keep_going, cloud), daemon=True).start()
+
+    def _on_backup(self):
+        url = self._validate_url()
+        if not url:
+            return
+        if not locate_tool("pg_dump")[0]:
+            self._warn(
+                "pg_dump is missing",
+                "Backups need pg_dump.exe. Copy it into the 'pgsql\\bin' folder next to this app (it sits "
+                "next to psql.exe in the PostgreSQL bin folder), then restart the app.",
+            )
+            return
+        fmt = self._fmt_key()
+        folder, name = os.path.split(os.path.expanduser(self.out_var.get().strip().strip('"')))
+        if not folder:
+            self._warn("Save as", "Please choose where to save the backup (use Browse…).")
+            return
+        name = normalize_backup_name(name or suggest_backup_name(url, fmt), fmt)
+        out = os.path.join(folder, name)
+        if os.path.exists(out):
+            ans = Dialog.ask(self, "warning", "Replace the existing file?", out, [("Cancel", False, "secondary"), ("Replace", True, "danger")])
+            if not ans:
+                return
+        self._backup_dir = folder
+        self.settings.update(backup_dir=folder, backup_format=fmt, portable=bool(self.portable_var.get()))
+        save_settings(self.settings)
+        content = self._content_by_label.get(self.content_var.get(), "all")
+        self.engine.reset()
+        self._set_busy(True, "Starting…")
+        threading.Thread(
+            target=self.engine.backup, args=(url, fmt, out, content, bool(self.portable_var.get())), daemon=True
+        ).start()
 
     def _on_cancel(self):
-        self.cancelled = True
-        if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
-        self.status.config(text="Cancelling…")
+        self.engine.cancel()
+        self.cancel_btn.configure(state="disabled", text="Cancelling…")
+        self._set_status("Cancelling…")
 
-    # ------------------------------------------------------------- workers
-    def _run(self, cmd, feed_factory=None) -> int:
-        """Run a command, streaming its output to the log. Returns exit code."""
-        self.proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if feed_factory else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            creationflags=NO_WINDOW,
-            env=tool_env(self.conn_env),
-        )
-        proc = self.proc
-
-        if feed_factory:
-            def feeder():
-                try:
-                    with feed_factory() as src:
-                        while True:
-                            chunk = src.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            proc.stdin.write(chunk)
-                except (BrokenPipeError, OSError):
-                    pass
-                finally:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-
-            threading.Thread(target=feeder, daemon=True).start()
-
-        for raw in iter(proc.stdout.readline, b""):
-            line = raw.decode("utf-8", errors="replace").rstrip()
-            if line:
-                if ERR_RE.search(line):
-                    self.err_lines.append(line)
-                self.q.put(("log", line))
-        return proc.wait()
-
-    def _prepare(self, url: str) -> str:
-        """Prepare the URL for the command-line tools (SSL, password via environment)."""
-        cli_url, extra, notes = prepare_url(url)
-        self.conn_env = extra
-        for n in notes:
-            self.q.put(("info", n))
-        return cli_url
-
-    def _connect_test(self, psql: str, url: str, attempts: int = 3) -> bool:
-        self.q.put(("status", "Testing connection…"))
-        err = ""
-        for i in range(attempts):
-            res = subprocess.run(
-                [psql, url, "-X", "-w", "-Atc",
-                 "SELECT current_database() || ' @ ' || split_part(version(), ',', 1)"],
-                capture_output=True,
-                creationflags=NO_WINDOW,
-                env=tool_env(self.conn_env),
+    def _on_close(self):
+        if self.busy:
+            ans = Dialog.ask(
+                self, "warning", "An operation is still running",
+                "Quit anyway? A restore in single-transaction mode is rolled back; a backup in progress is discarded.",
+                [("Keep running", False, "secondary"), ("Quit", True, "danger")],
             )
-            out = res.stdout.decode("utf-8", "replace").strip()
-            err = res.stderr.decode("utf-8", "replace").strip()
-            if res.returncode == 0:
-                self.q.put(("info", f"Connected: {out}"))
-                return True
-            low = err.lower()
-            transient = any(s in low for s in (
-                "timeout", "timed out", "could not connect", "connection refused",
-                "terminating connection", "starting up", "server closed the connection",
-            ))
-            if transient and i < attempts - 1 and not self.cancelled:
-                self.q.put(("info", "Couldn't connect yet - retrying in 4 s (a cloud database may be waking up)…"))
-                time.sleep(4)
-                continue
-            break
-        self.q.put(("log", f"Connection failed: {err}"))
-        hint = connection_hint(err)
-        if hint:
-            self.q.put(("info", hint))
-        return False
-
-    def _test_worker(self, url: str):
-        try:
-            psql = find_tool("psql")
-            ok = self._connect_test(psql, self._prepare(url))
-            if ok:
-                self.q.put(("done", True, "Connection OK", "Connection OK\nThe database is reachable."))
-            else:
-                self.q.put(("done", False, "Connection failed", "Connection failed\nSee the log for details."))
-        except Exception as e:  # noqa: BLE001
-            self.q.put(("done", False, "Error", f"Error\n{e}"))
-
-    def _restore_worker(self, path: str, url: str, clean: bool, keep_going: bool = False, cloud: bool = False):
-        self.err_lines = []
-        tmp_list = None
-        try:
-            fmt = detect_format(path)
-            self.q.put(("info", f"File: {path}"))
-            self.q.put(("info", f"Format: {fmt}"))
-            self.q.put(("info", f"Database: {mask(url)}"))
-
-            psql = find_tool("psql")
-            cli_url = self._prepare(url)
-            is_archive = fmt in ("custom", "tar", "directory")
-            pg_restore = find_tool("pg_restore") if is_archive else None
-
-            if not self._connect_test(psql, cli_url):
-                self.q.put(("done", False, "Connection failed", "Connection failed\nSee the log for details."))
+            if not ans:
                 return
+            self.engine.cancel()
+            time.sleep(0.3)
+        self.destroy()
 
-            self.q.put(("status", "Restoring…"))
-            if is_archive:
-                cmd = [pg_restore, "--dbname", cli_url, "--no-owner", "--no-privileges", "--no-password", "--verbose"]
-                if not keep_going:
-                    cmd.append("--single-transaction")
-                if clean:
-                    cmd += ["--clean", "--if-exists"]
-                if cloud:
-                    tmp_list, skipped = make_restore_list(pg_restore, path, tool_env(self.conn_env))
-                    if tmp_list:
-                        cmd += ["--use-list", tmp_list]
-                        if skipped:
-                            self.q.put(("info", f"Cloud-friendly mode left out {skipped} item(s) managed databases don't allow (extension comments / built-in schema)."))
-                cmd.append(path)
-                code = self._run(cmd)
-            else:
-                self._filter = None
 
-                def opener():
-                    raw = gzip.open(path, "rb") if fmt == "gzip-sql" else open(path, "rb")
-                    if cloud:
-                        self._filter = FilteredSql(raw)
-                        return self._filter
-                    return raw
+def log_crash(exc, val, tb) -> str:
+    """Append a traceback to %APPDATA%\\PG Restore\\crash.log. Returns the traceback text."""
+    import traceback
 
-                if clean:
-                    self.q.put(("info", "Note: 'Drop existing objects' only works with .dump files, so it is ignored for a plain .sql file."))
-                cmd = [psql, cli_url, "-X", "-w"]
-                if not keep_going:
-                    cmd += ["-v", "ON_ERROR_STOP=1", "--single-transaction"]
-                cmd += ["-f", "-"]
-                code = self._run(cmd, feed_factory=opener)
-                if self._filter and self._filter.skipped:
-                    self.q.put(("info", f"Cloud-friendly mode skipped {self._filter.skipped} owner/permission statement(s)."))
-
-            n_err = len(self.err_lines)
-            first_err = mask(self.err_lines[0]).strip()[:500] if self.err_lines else ""
-            detail = ""
-            if first_err:
-                detail += f"\n\nFirst error:\n{first_err}"
-                hint = hint_for(first_err)
-                if hint:
-                    detail += f"\n\nWhat it usually means:\n{hint}"
-
-            if self.cancelled:
-                if keep_going:
-                    note = "Restore cancelled\nSome changes may already have been applied."
-                else:
-                    note = "Restore cancelled\nNothing was committed (single transaction)."
-                self.q.put(("done", False, "Cancelled", note))
-            elif code == 0 and not (keep_going and n_err):
-                self.q.put(("done", True, "Done", "Restore completed successfully\nYour database has been restored."))
-            elif keep_going and n_err and code in (0, 1):
-                self.q.put((
-                    "done", True, "Finished with errors",
-                    f"Restore finished with {n_err} error(s)\n"
-                    "The rest of the backup was loaded. Many errors (owners, permissions, objects "
-                    f"that already exist) are harmless - check the log.{detail}",
-                ))
-            else:
-                if keep_going:
-                    effect = "The restore stopped early, so some changes may have been applied."
-                else:
-                    effect = "Nothing was changed because the restore ran as a single transaction."
-                self.q.put((
-                    "done", False, "Restore failed",
-                    f"Restore failed (exit code {code})\n{effect}{detail}",
-                ))
-        except Exception as e:  # noqa: BLE001
-            self.q.put(("done", False, "Error", f"Error\n{e}"))
-        finally:
-            if tmp_list:
-                try:
-                    os.remove(tmp_list)
-                except OSError:
-                    pass
+    text = "".join(traceback.format_exception(exc, val, tb))
+    try:
+        path = os.path.join(os.path.dirname(settings_path()), "crash.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')}  v{APP_VERSION} ---\n{text}")
+    except OSError:
+        pass
+    return text
 
 
 def main():
-    if IS_WIN:
-        try:  # crisp text on high-DPI screens
+    try:
+        App().mainloop()
+    except Exception:  # noqa: BLE001  - a windowed exe has no console, so show the problem instead of vanishing
+        text = log_crash(*sys.exc_info())
+        msg = f"{APP_NAME} could not start.\n\n{text.strip().splitlines()[-1]}\n\nDetails were saved to:\n{os.path.join(os.path.dirname(settings_path()), 'crash.log')}"
+        if IS_WIN:
             import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:  # noqa: BLE001
-            pass
-    App().mainloop()
+
+            ctypes.windll.user32.MessageBoxW(0, msg, APP_NAME, 0x10)
+        else:
+            print(msg, file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
