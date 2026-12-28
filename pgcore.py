@@ -17,7 +17,7 @@ import time
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 APP_NAME = "PG Restore"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.1.0"
 APP_AUTHOR = "AziF"
 
 IS_WIN = os.name == "nt"
@@ -458,7 +458,7 @@ FORMAT_LABELS = {
 # key -> (label shown in the UI, file extension, description)
 BACKUP_FORMATS = {
     "custom": (
-        "Custom archive (.dump) · recommended",
+        "Custom (.dump) · recommended",
         ".dump",
         "Compressed, includes everything and restores fast. Lets you restore only parts later. "
         "Restores with this app or pg_restore.",

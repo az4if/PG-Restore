@@ -70,6 +70,9 @@ ACCENT_HOVER = ("#1d4ed8", "#2f6fe3")
 ACCENT_SOFT = ("#e4ebff", "#1a2747")
 HOVER_SOFT = ("#eceff6", "#202534")
 DISABLED_BG = ("#c5cad6", "#2a3040")
+TRACK = ("#dfe3ec", "#252a36")
+SEG_TEXT = ("#1e293b", "#cdd3df")
+ON_ACCENT = ("#ffffff", "#ffffff")
 LOG_BG = ("#f7f8fc", "#090b0f")
 OK = ("#15803d", "#4ade80")
 ERR = ("#dc2626", "#f87171")
@@ -125,20 +128,20 @@ def configure_theme():
         corner_radius=9, border_width=1, fg_color=FIELD, border_color=FIELD_BORDER,
         text_color=TEXT, placeholder_text_color=MUTED,
     )
-    T["CTkSwitch"].update(
-        fg_color=("#aab3c5", "#3a4256"), progress_color=ACCENT, button_color=("#ffffff", "#e8ebf2"),
-        button_hover_color=("#f1f3f8", "#ffffff"), text_color=TEXT, text_color_disabled=MUTED, border_width=3,
+    T["CTkCheckBox"].update(
+        corner_radius=6, border_width=2, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+        border_color=("#94a0b8", "#4a5368"), checkmark_color=ON_ACCENT, text_color=TEXT, text_color_disabled=MUTED,
     )
-    T["CTkProgressBar"].update(fg_color=("#dfe3ec", "#252a36"), progress_color=ACCENT)
+    T["CTkProgressBar"].update(fg_color=TRACK, progress_color=ACCENT)
     T["CTkSegmentedButton"].update(
         corner_radius=10, border_width=3, fg_color=("#e3e6ee", "#1b1f2a"), selected_color=ACCENT,
         selected_hover_color=ACCENT_HOVER, unselected_color=("#e3e6ee", "#1b1f2a"),
-        unselected_hover_color=("#d6dae5", "#252a38"), text_color=("#1e293b", "#cdd3df"),
+        unselected_hover_color=("#d6dae5", "#252a38"), text_color=SEG_TEXT,
         text_color_disabled=MUTED,
     )
-    # selected segment text is white on the accent colour: set per widget (see seg_style)
+    # selected segment text is white on the accent colour: see seg_select
     T["CTkOptionMenu"].update(
-        corner_radius=9, fg_color=FIELD, button_color=FIELD_BORDER, button_hover_color=("#c3c9d6", "#3a4256"),
+        corner_radius=9, fg_color=FIELD, button_color=FIELD, button_hover_color=HOVER_SOFT,
         text_color=TEXT, text_color_disabled=MUTED,
     )
     T["DropdownMenu"].update(fg_color=CARD, hover_color=HOVER_SOFT, text_color=TEXT)
@@ -173,6 +176,13 @@ def autowrap(label, container, pad=0):
     def _resize(event):
         label.configure(wraplength=max(120, int(event.width / max(label._get_widget_scaling(), 0.1)) - pad))
     container.bind("<Configure>", _resize, add="+")
+
+
+def seg_select(seg, value):
+    """Select a segment and keep its label readable (CustomTkinter has one text colour for all segments)."""
+    seg.set(value)
+    for name, button in seg._buttons_dict.items():
+        button.configure(text_color=ON_ACCENT if name == value else SEG_TEXT)
 
 
 def divider(master):
@@ -406,32 +416,31 @@ class App(ctk.CTk):
 
         # header ---------------------------------------------------------
         head = self._head = ctk.CTkFrame(self, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=26, pady=(18, 12))
+        head.grid(row=0, column=0, sticky="ew", padx=26, pady=(14, 12))
         head.columnconfigure(1, weight=1)
         try:
             logo = ctk.CTkImage(
                 light_image=Image.open(resource_path("assets", "logo_dark.png")),
                 dark_image=Image.open(resource_path("assets", "logo_light.png")),
-                size=(55, 44),
+                size=(45, 36),
             )
-            ctk.CTkLabel(head, image=logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 16))
+            ctk.CTkLabel(head, image=logo, text="").grid(row=0, column=0, rowspan=2, padx=(0, 14))
         except OSError:
             pass
         trow = ctk.CTkFrame(head, fg_color="transparent")
         trow.grid(row=0, column=1, sticky="sw")
-        text_label(trow, APP_NAME, 24, True).pack(side="left")
-        text_label(trow, f"by {APP_AUTHOR}", 12, color=MUTED).pack(side="left", padx=(10, 0), pady=(8, 0))
+        text_label(trow, APP_NAME, 20, True).pack(side="left")
+        text_label(trow, f"by {APP_AUTHOR}", 12, color=MUTED).pack(side="left", padx=(10, 0), pady=(5, 0))
         text_label(head, "Restore and back up PostgreSQL databases, local or in the cloud.", 13, color=MUTED).grid(
             row=1, column=1, sticky="nw"
         )
         theme_box = ctk.CTkFrame(head, fg_color="transparent")
         theme_box.grid(row=0, column=2, rowspan=2, sticky="e")
-        text_label(theme_box, "Theme", 11, color=MUTED).pack(anchor="e", pady=(0, 2))
         self.theme_seg = ctk.CTkSegmentedButton(
             theme_box, values=["Light", "Dark", "System"], command=self._on_theme, height=32, font=F(12),
             selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
         )
-        self.theme_seg.set(self.settings.get("appearance") if self.settings.get("appearance") in ("Light", "Dark") else "System")
+        seg_select(self.theme_seg, self.settings.get("appearance") if self.settings.get("appearance") in ("Light", "Dark") else "System")
         self.theme_seg.pack(anchor="e")
 
         # two columns: controls on the left, activity on the right ---------
@@ -450,8 +459,8 @@ class App(ctk.CTk):
         left.columnconfigure(0, weight=1)
         self.action_bar = ctk.CTkFrame(leftcol, fg_color="transparent")  # always visible, even when the form scrolls
         self.action_bar.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        self.restore_btn = primary_button(self.action_bar, "Restore database", self._on_restore, width=200)
-        self.backup_btn = primary_button(self.action_bar, "Back up database", self._on_backup, width=200)
+        self.restore_btn = primary_button(self.action_bar, "Restore database", self._on_restore)
+        self.backup_btn = primary_button(self.action_bar, "Back up database", self._on_backup)
         left._parent_canvas.bind("<Configure>", self._sync_scrollbar, add="+")
         left.bind("<Configure>", self._sync_scrollbar, add="+")
         right = Card(main)
@@ -461,7 +470,7 @@ class App(ctk.CTk):
 
         # database connection ------------------------------------------------
         conn = Card(left)
-        conn.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        conn.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         conn.columnconfigure(0, weight=1)
         top = ctk.CTkFrame(conn, fg_color="transparent")
         top.grid(row=0, column=0, columnspan=3, sticky="ew", padx=18, pady=(14, 8))
@@ -487,7 +496,7 @@ class App(ctk.CTk):
             left, values=["Restore", "Backup"], command=self._on_mode, height=40, font=F(14, True),
             selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
         )
-        self.mode_seg.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        self.mode_seg.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
         # restore / backup panels (same cell, one visible at a time) -----------
         panel = ctk.CTkFrame(left, fg_color="transparent")
@@ -513,11 +522,17 @@ class App(ctk.CTk):
         self.cancel_btn.grid(row=0, column=1, padx=(10, 0))
         self.cancel_btn.grid_remove()
         self.progress = ctk.CTkProgressBar(right, height=6, mode="determinate")
+        self.progress.configure(progress_color=TRACK)
         self.progress.set(0)
         self.progress.grid(row=2, column=0, sticky="ew", padx=18, pady=(8, 10))
         self.log = ctk.CTkTextbox(right, wrap="none", font=F(12, mono=True), activate_scrollbars=True)
         self.log.grid(row=3, column=0, sticky="nsew", padx=10, pady=(0, 10))
         self.log.configure(state="disabled")
+        self.empty_log = ctk.CTkLabel(
+            right, text="No activity yet\nOutput from tests, restores and backups appears here.",
+            font=F(12), text_color=MUTED, fg_color=LOG_BG, wraplength=260,
+        )
+        self._show_empty_log()
 
         # footer -----------------------------------------------------------------
         foot = self._foot = ctk.CTkFrame(self, fg_color="transparent")
@@ -527,14 +542,14 @@ class App(ctk.CTk):
         text_label(foot, f"v{APP_VERSION}", 12, color=MUTED).pack(side="right")
 
     def _option(self, parent, row, title, desc, variable, command=None):
-        sw = ctk.CTkSwitch(
+        sw = ctk.CTkCheckBox(
             parent, text=title, variable=variable, command=command, font=F(13, True),
-            switch_width=40, switch_height=20,
+            checkbox_width=20, checkbox_height=20,
         )
-        sw.grid(row=row, column=0, columnspan=3, sticky="w", padx=18, pady=(12, 0))
+        sw.grid(row=row, column=0, columnspan=3, sticky="w", padx=18, pady=(10, 0))
         d = text_label(parent, desc, 12, color=MUTED)
-        d.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=(66, 18), pady=(1, 0))
-        autowrap(d, parent, 86)
+        d.grid(row=row + 1, column=0, columnspan=3, sticky="ew", padx=(46, 18), pady=(1, 0))
+        autowrap(d, parent, 66)
         return sw
 
     def _build_restore(self, parent):
@@ -561,7 +576,7 @@ class App(ctk.CTk):
             "Keeps going when a statement fails. Nothing is rolled back.",
             self.keep_var,
         )
-        ctk.CTkFrame(c, height=14, fg_color="transparent").grid(row=9, column=0)
+        c.grid_rowconfigure(9, minsize=14)
 
     def _build_backup(self, parent):
         c = self.backup_card = Card(parent)
@@ -593,29 +608,32 @@ class App(ctk.CTk):
         self.fmt_desc.grid(row=2, column=0, columnspan=2, sticky="ew", padx=18, pady=(8, 0))
         autowrap(self.fmt_desc, c, 36)
 
-        self.portable_sw = ctk.CTkSwitch(
-            c, text="Portable backup", variable=self.portable_var, font=F(13, True), switch_width=40, switch_height=20
-        )
-        self.portable_sw.grid(row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(14, 0))
-        d = text_label(c, "Skips owners and permissions, so it restores cleanly on any server.", 12, color=MUTED)
-        d.grid(row=4, column=0, columnspan=2, sticky="ew", padx=(66, 18), pady=(1, 0))
-        autowrap(d, c, 86)
-
-        divider(c).grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(14, 0))
-        text_label(c, "Save as", 12, True, MUTED).grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(12, 4))
+        text_label(c, "Save as", 12, True, MUTED).grid(row=3, column=0, columnspan=2, sticky="w", padx=18, pady=(12, 4))
         row = ctk.CTkFrame(c, fg_color="transparent")
-        row.grid(row=7, column=0, columnspan=2, sticky="ew", padx=18)
+        row.grid(row=4, column=0, columnspan=2, sticky="ew", padx=18)
         row.columnconfigure(0, weight=1)
         self.out_entry = ctk.CTkEntry(row, textvariable=self.out_var, height=40, font=F(13))
         self.out_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+        self.out_var.trace_add("write", lambda *_: self.after_idle(self._show_out_tail))
+        self.out_entry.bind("<Configure>", lambda _e: self._show_out_tail(), add="+")
         self.out_entry.bind("<KeyRelease>", lambda _e: setattr(self, "_out_touched", True))
         ghost_button(row, "Browse…", self._browse_save, width=88, height=40).grid(row=0, column=1)
 
-        ctk.CTkFrame(c, height=14, fg_color="transparent").grid(row=8, column=0)
+        divider(c).grid(row=5, column=0, columnspan=2, sticky="ew", padx=18, pady=(12, 0))
+        self.portable_sw = ctk.CTkCheckBox(
+            c, text="Portable backup", variable=self.portable_var, font=F(13, True), checkbox_width=20, checkbox_height=20
+        )
+        self.portable_sw.grid(row=6, column=0, columnspan=2, sticky="w", padx=18, pady=(10, 0))
+        d = text_label(c, "Skips owners and permissions, so it restores cleanly on any server.", 12, color=MUTED)
+        d.grid(row=7, column=0, columnspan=2, sticky="ew", padx=(46, 18), pady=(1, 0))
+        autowrap(d, c, 66)
+
+        c.grid_rowconfigure(8, minsize=14)
         self._on_fmt_change(self.fmt_var.get(), save=False)
 
     # --------------------------------------------------------- appearance
     def _on_theme(self, value):
+        seg_select(self.theme_seg, value)
         ctk.set_appearance_mode(value)
         self.settings["appearance"] = value
         save_settings(self.settings)
@@ -633,10 +651,10 @@ class App(ctk.CTk):
 
     # ------------------------------------------------------------ UI utils
     def _on_mode(self, value):
-        self.mode_seg.set(value)
+        seg_select(self.mode_seg, value)
         self.restore_btn.pack_forget()
         self.backup_btn.pack_forget()
-        (self.restore_btn if value == "Restore" else self.backup_btn).pack(side="right")
+        (self.restore_btn if value == "Restore" else self.backup_btn).pack(fill="x")
         if value == "Restore":
             self.backup_card.grid_remove()
             self.restore_card.grid()
@@ -691,6 +709,11 @@ class App(ctk.CTk):
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
+        self._show_empty_log()
+
+    def _show_empty_log(self):
+        self.empty_log.place(in_=self.log, relx=0.5, rely=0.45, anchor="center")
+        self.empty_log.lift()
 
     def _browse_file(self):
         p = filedialog.askopenfilename(
@@ -738,6 +761,10 @@ class App(ctk.CTk):
     def _fmt_key(self) -> str:
         return self._fmt_by_label.get(self.fmt_var.get(), "custom")
 
+    def _show_out_tail(self):
+        if self.focus_get() is not self.out_entry._entry:  # don't move the view while the user types
+            self.out_entry._entry.xview_moveto(1.0)
+
     def _on_fmt_change(self, _value=None, save=True):
         key = self._fmt_key()
         self.fmt_desc.configure(text=BACKUP_FORMATS[key][2])
@@ -766,6 +793,7 @@ class App(ctk.CTk):
             follow = self.log.yview()[1] >= 0.99  # only follow new output if the user hasn't scrolled up
         except (tk.TclError, IndexError):
             follow = True
+        self.empty_log.place_forget()
         self.log.configure(state="normal")
         for text, tag in items:
             self.log.insert("end", text.rstrip("\n") + "\n", tag or ())
@@ -794,13 +822,14 @@ class App(ctk.CTk):
             self.cancel_btn.grid_remove()
             self.progress.stop()
             self.progress.configure(mode="determinate")
+            self.progress.configure(progress_color=TRACK)
             self.progress.set(0)
         if status is not None:
             self._set_status(status)
 
     def _finish_progress(self, ok: bool):
         self.progress.configure(progress_color=OK if ok else ERR)
-        self.progress.set(1 if ok else 0.0001)
+        self.progress.set(1)
 
     # ------------------------------------------------------- queue polling
     def _poll(self):
